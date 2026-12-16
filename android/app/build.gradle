@@ -6,6 +6,16 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+def releaseTaskRequested = gradle.startParameter.taskNames.any { taskName ->
+    taskName.toLowerCase(Locale.ROOT).contains("release")
+}
+def requiredReleaseSigningProperties = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword']
+def hasCompleteReleaseSigningProperties = requiredReleaseSigningProperties.every { propertyName ->
+    keystoreProperties[propertyName]?.toString()?.trim()
+}
+
+def isolatedQaApk = providers.gradleProperty('spyQaApk').map { it == 'true' }.orElse(false)
+
 android {
     namespace = "com.quantumLimited.SPY"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -24,7 +34,7 @@ android {
     }
     signingConfigs {
         release {
-            if (keystorePropertiesFile.exists()) {
+            if (keystorePropertiesFile.exists() && hasCompleteReleaseSigningProperties) {
                 keyAlias keystoreProperties['keyAlias']
                 keyPassword keystoreProperties['keyPassword']
                 storeFile file(keystoreProperties['storeFile'])
@@ -33,6 +43,13 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (isolatedQaApk.get()) {
+                applicationIdSuffix ".qa"
+                resValue "string", "app_name", "SPY QA"
+                resValue "string", "title_activity_main", "SPY QA"
+            }
+        }
         release {
             if (keystorePropertiesFile.exists()) {
                 signingConfig signingConfigs.release
@@ -43,6 +60,35 @@ android {
     }
 }
 
+if (releaseTaskRequested) {
+    if (!keystorePropertiesFile.exists()) {
+        throw new GradleException(
+            "Release signing is not configured. Create android/key.properties from " +
+            "android/key.properties.example and use a private upload key."
+        )
+    }
+
+    def missingReleaseSigningProperties = requiredReleaseSigningProperties.findAll { propertyName ->
+        !keystoreProperties[propertyName]?.toString()?.trim()
+    }
+    if (!missingReleaseSigningProperties.isEmpty()) {
+        throw new GradleException(
+            "Release signing configuration is incomplete. Missing properties: " +
+            missingReleaseSigningProperties.join(', ')
+        )
+    }
+
+    def configuredReleaseKeystore = file(keystoreProperties['storeFile'])
+    if (configuredReleaseKeystore.name == 'release-key.keystore') {
+        throw new GradleException(
+            "Refusing to use the legacy release-key.keystore because it was exposed in git history."
+        )
+    }
+    if (!configuredReleaseKeystore.isFile()) {
+        throw new GradleException("The configured private upload keystore file does not exist.")
+    }
+}
+
 repositories {
     flatDir{
         dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
@@ -50,6 +96,8 @@ repositories {
 }
 
 dependencies {
+    debugImplementation "com.google.android.gms:play-services-ads:25.5.0"
+    debugImplementation "com.google.android.ump:user-messaging-platform:4.0.0"
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
