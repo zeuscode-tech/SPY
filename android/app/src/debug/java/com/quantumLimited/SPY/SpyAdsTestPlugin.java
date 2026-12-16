@@ -29,8 +29,9 @@ public class SpyAdsTestPlugin extends Plugin {
     private static final long MAX_CACHE_AGE = 50 * 60_000;
     private boolean enabled, updating, consentVerified, initialising, initialised, loading, showing;
     private long readyAt;
+    private String adLoadState = "idle";
     private long lastShown = Long.MIN_VALUE;
-    private int lastAttempt;
+    private int lastAttempt, consentGeneration, settingsGeneration;
     private InterstitialAd ready;
 
     private ConsentInformation consent() {
@@ -57,8 +58,12 @@ public class SpyAdsTestPlugin extends Plugin {
     private void report(PluginCall call) {
         JSObject result = new JSObject();
         result.put("enabled", enabled);
-        result.put("canRequestAds", consentVerified && consent().canRequestAds());
+        result.put("canRequestAds", enabled && consentVerified && consent().canRequestAds());
         result.put("privacyRequired", privacyRequired());
+        result.put("networkValidated", online());
+        result.put("consentState", consent().getConsentStatus() == ConsentInformation.ConsentStatus.REQUIRED
+            ? "required" : "other");
+        result.put("adLoadState", ready != null ? "ready" : adLoadState);
         call.resolve(result);
     }
 
@@ -67,28 +72,80 @@ public class SpyAdsTestPlugin extends Plugin {
         getActivity().runOnUiThread(() -> report(call));
     }
 
+    private int invalidateConsent() {
+        consentVerified = false;
+        ready = null;
+        return ++consentGeneration;
+    }
+
+    @PluginMethod
+    public void disable(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            enabled = false;
+            invalidateConsent();
+            // Preserve the existing cooldown and round attempt fence.
+            report(call);
+        });
+    }
+
+    @PluginMethod
+    public void leaveSettings(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            ++settingsGeneration;
+            call.resolve();
+        });
+    }
+
+    private boolean canPresentConsent(Activity activity, int generation, int settings) {
+        return enabled && generation == consentGeneration && settings == settingsGeneration
+            && focused(activity);
+    }
+
+    private void completeConsent(PluginCall call, int generation, boolean approved) {
+        consentVerified = enabled && generation == consentGeneration
+            && approved && consent().canRequestAds();
+        updating = false;
+        preload();
+        report(call);
+    }
+
     @PluginMethod
     public void prepare(PluginCall call) {
         Activity activity = getActivity();
         activity.runOnUiThread(() -> {
+            if (updating) {
+                report(call);
+                return;
+            }
             enabled = true;
-            if (updating || !online() || !focused(activity)) {
+            if (!online() || !focused(activity)) {
                 report(call);
                 return;
             }
             updating = true;
-            consentVerified = false;
-            ready = null;
+            int generation = invalidateConsent();
+            int settings = settingsGeneration;
             consent().requestConsentInfoUpdate(activity, new ConsentRequestParameters.Builder().build(),
-                () -> UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity, error -> {
-                    consentVerified = error == null && consent().canRequestAds();
-                    updating = false;
-                    preload();
-                    report(call);
-                }), error -> {
-                    updating = false;
-                    report(call);
-                });
+                () -> {
+                    if (consent().getConsentStatus() != ConsentInformation.ConsentStatus.REQUIRED) {
+                        // No dialog is needed. Leaving Settings does not invalidate UMP consent.
+                        completeConsent(call, generation, true);
+                        return;
+                    }
+                    if (!canPresentConsent(activity, generation, settings)
+                        || !consent().isConsentFormAvailable()) {
+                        completeConsent(call, generation, false);
+                        return;
+                    }
+                    // Separate loading from presentation so Settings can be left while loading.
+                    UserMessagingPlatform.loadConsentForm(activity, form -> {
+                        if (!canPresentConsent(activity, generation, settings)) {
+                            completeConsent(call, generation, false);
+                            return;
+                        }
+                        form.show(activity, error -> completeConsent(call, generation, error == null));
+                    }, error -> completeConsent(call, generation, false));
+                }, error -> completeConsent(call, generation, false));
         });
     }
 
@@ -101,10 +158,10 @@ public class SpyAdsTestPlugin extends Plugin {
                 return;
             }
             updating = true;
-            consentVerified = false;
-            ready = null;
+            int generation = invalidateConsent();
             UserMessagingPlatform.showPrivacyOptionsForm(activity, error -> {
-                consentVerified = error == null && consent().canRequestAds();
+                consentVerified = enabled && generation == consentGeneration
+                    && error == null && consent().canRequestAds();
                 updating = false;
                 preload();
                 report(call);
@@ -176,16 +233,27 @@ public class SpyAdsTestPlugin extends Plugin {
             return;
         }
         loading = true;
+        int generation = consentGeneration;
+        adLoadState = "loading";
         InterstitialAd.load(getContext(), TEST_UNIT, new AdRequest.Builder().build(),
             new InterstitialAdLoadCallback() {
                 @Override public void onAdLoaded(@NonNull InterstitialAd ad) {
                     loading = false;
-                    if (!updating && consentVerified && consent().canRequestAds()) {
+                    // Never show an ad loaded before the latest privacy choice.
+                    if (enabled && generation == consentGeneration && !updating
+                        && consentVerified && consent().canRequestAds()) {
+                        adLoadState = "loaded";
                         ready = ad;
                         readyAt = SystemClock.elapsedRealtime();
+                    } else if (generation != consentGeneration) {
+                        preload();
                     }
                 }
-                @Override public void onAdFailedToLoad(@NonNull LoadAdError error) { loading = false; }
+                @Override public void onAdFailedToLoad(@NonNull LoadAdError error) {
+                    loading = false;
+                    if (generation != consentGeneration) preload();
+                    else adLoadState = error.getCode() == AdRequest.ERROR_CODE_NO_FILL ? "no-fill" : "load-error";
+                }
             });
     }
 }

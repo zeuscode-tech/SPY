@@ -9,7 +9,9 @@ import { normalizeUiText, uiTextIncludes } from "./smoke-text.mjs";
 
 const PACKAGE = "com.quantumLimited.SPY";
 const ARTIFACTS = process.env.SPY_SMOKE_ARTIFACTS || "smoke-artifacts";
+const TEST_ONLINE_ADS = process.env.SPY_TEST_ONLINE_ADS === "1";
 const TEST_OFFLINE_ADS = process.env.SPY_TEST_OFFLINE_ADS === "1";
+if (TEST_ONLINE_ADS && TEST_OFFLINE_ADS) throw Error("Choose one ad QA mode");
 mkdirSync(ARTIFACTS, { recursive: true });
 const log = [];
 const failures = [];
@@ -20,6 +22,17 @@ function adb(...args) {
     throw Error(`adb ${args.join(" ")} failed: ${proc.error || proc.stderr}`);
   }
   return proc.stdout.trim();
+}
+function hasGoogleAdForeground() {
+  return adb("shell", "dumpsys", "activity", "activities").split("\n")
+    .some((line) => /mResumedActivity|topResumedActivity/.test(line) &&
+      line.includes(`${PACKAGE}/com.google.android.gms.ads.AdActivity`));
+}
+function readTestAdLabel() {
+  screenshot("12-online-native-ad");
+  const ocr = spawnSync("tesseract", [`${ARTIFACTS}/12-online-native-ad.png`, "stdout",
+    "--psm", "11", "-l", "eng"], { encoding: "utf8", timeout: 10000 });
+  return ocr.status === 0 && /\bTest\s+Ad\b/i.test(ocr.stdout || "");
 }
 function assertGameForeground(phase) {
   const activity = adb("shell", "dumpsys", "activity", "activities");
@@ -182,13 +195,15 @@ async function main() {
       throw Error(`Button absent/disabled: ${needle}`);
     };
 
-    adb("shell", "svc", "wifi", "disable");
-    adb("shell", "svc", "data", "disable");
-    networkDisabled = true;
+    if (!TEST_ONLINE_ADS) {
+      networkDisabled = true;
+      adb("shell", "svc", "wifi", "disable");
+      adb("shell", "svc", "data", "disable");
+    }
     await cdp.send("Page.reload", { ignoreCache: true });
     await sleep(1000);
     await waitFor("Найди");
-    result("Offline WebView reload reaches SPY setup", true, "Wi-Fi and mobile data disabled by ADB");
+    if (!TEST_ONLINE_ADS) result("Offline WebView reload reaches SPY setup", true, "Wi-Fi and mobile data disabled by ADB");
     result("Debug app opens into SPY 2.0 setup", true);
     screenshot("01-setup");
 
@@ -220,7 +235,7 @@ async function main() {
     );
     await click("Сохранить и вернуться");
     await waitFor("Найди");
-    result("Settings save player name locally and persist offline", true);
+    result(TEST_ONLINE_ADS ? "Settings persist on WebView reload" : "Settings save player name locally and persist offline", true);
 
     await click("Изменить");
     await waitFor("Твой набор");
@@ -249,6 +264,23 @@ async function main() {
     })()`, "Empty selection lost on WebView reload");
     result("Empty category selection persists on reload", true);
 
+    const nativeAdState = () => evaluate("window.Capacitor?.Plugins?.SpyAdsTest?.status()");
+    if (TEST_ONLINE_ADS) {
+      await click("Открыть настройки", "aria");
+      await click("Включить тестовую рекламу");
+      // Never fake, dismiss or choose consent on behalf of a test device.
+      try {
+        await waitForValue("(async()=>{const s=await window.Capacitor?.Plugins?.SpyAdsTest?.status();return s?.enabled===true&&s?.canRequestAds===true})()",
+          "Native consent is not granted for this test run", 15000);
+      } catch {
+        const state = await nativeAdState().catch(() => null);
+        throw Error(!state?.networkValidated ? "NETWORK_UNAVAILABLE_OR_STATUS_TIMEOUT" :
+          state.consentState === "required" ? "CONSENT_REQUIRED" : "CONSENT_UNAVAILABLE_OR_TIMEOUT");
+      }
+      assertGameForeground("online settings after consent");
+      await click("Сохранить и вернуться");
+      await waitFor("Найди");
+    }
     if (TEST_OFFLINE_ADS) {
       // After the final intentional page reload, opt in only while offline.
       await click("Открыть настройки", "aria");
@@ -417,16 +449,50 @@ async function main() {
         assertGameForeground("offline third discussion");
       }
     }
+    const boundary = TEST_ONLINE_ADS ? await nativeAdState() : null;
     await click("В главное меню");
+    if (TEST_ONLINE_ADS) {
+      let shown = false;
+      for (let i = 0; i < 20; i++) {
+        if (hasGoogleAdForeground()) { shown = true; break; }
+        await sleep(200);
+      }
+      if (!shown) {
+        await waitFor("Найди");
+        assertGameForeground("no-impression continuation");
+        const current = await nativeAdState().catch(() => null);
+        throw Error("NO_VERIFIED_IMPRESSION: " + JSON.stringify({
+          atBoundary: boundary, afterBoundary: current,
+          outcome: boundary?.adLoadState === "no-fill" ? "SDK_NO_FILL" :
+            boundary?.adLoadState === "loading" ? "NO_AD_READY_AT_BOUNDARY" :
+            boundary?.adLoadState === "ready" ? "READY_BUT_NOT_OBSERVED" : "CAUSE_NOT_VERIFIED",
+        }));
+      }
+      const label = readTestAdLabel();
+      writeFileSync(`${ARTIFACTS}/online-native-activity.txt`,
+        adb("shell", "dumpsys", "activity", "activities").split("\n").filter(line =>
+          /mResumedActivity|topResumedActivity/.test(line)).join("\n"));
+      // Hardware Back only; no creative/CTA tap. Some creatives may not
+      // dismiss with Back. In that case this optional suite must not pass.
+      adb("shell", "input", "keyevent", "KEYCODE_BACK");
+      for (let i = 0; i < 20 && hasGoogleAdForeground(); i++) await sleep(250);
+      assertGameForeground("dismissed native test ad");
+      if (!label) throw Error("NATIVE_AD_OBSERVED_BUT_VISIBLE_TEST_AD_LABEL_NOT_VERIFIED");
+      result("Google AdActivity displayed a visible Test Ad at the third-round menu exit", true);
+    }
     await waitFor("Найди");
-    assertGameForeground("offline menu after third completed round");
+    assertGameForeground("menu after third completed round");
     screenshot("12-offline-after-ad-boundary");
     await click("Начать игру");
     await waitFor("Секретная карта");
     assertGameForeground("offline new round after ad boundary");
-    result("Three offline rounds, eligible menu exit and next round remain usable without a foreground interstitial",
-      true, TEST_OFFLINE_ADS ? "native test ads enabled offline" : "default opt-out");
-    note("Native AdMob test impression", "Offline gameplay smoke does not verify an online native test ad");
+    if (TEST_ONLINE_ADS) {
+      result("Game restarts after native test ad dismissal", true);
+    } else {
+      result("Three offline rounds, eligible menu exit and next round remain usable without a foreground interstitial",
+        true, TEST_OFFLINE_ADS ? "native test ads enabled offline" : "default opt-out");
+      note("Native AdMob test impression", "Offline gameplay smoke does not verify an online native test ad");
+    }
     note("Physical simultaneous multi-touch hardware", "WebView pointer logic passed; simultaneous hardware contacts require a manual device run");
   } catch (error) {
     console.error("Smoke failed:", error);

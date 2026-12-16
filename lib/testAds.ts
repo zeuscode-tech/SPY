@@ -5,6 +5,8 @@ export type TestAdsStatus = { enabled: boolean; canRequestAds: boolean; privacyR
 interface TestAdsBridge {
   status(): Promise<TestAdsStatus>;
   prepare(): Promise<TestAdsStatus>;
+  disable(): Promise<TestAdsStatus>;
+  leaveSettings(): Promise<void>;
   privacyOptions(): Promise<TestAdsStatus>;
   tryShow(request: { round: number; timestamp: number }): Promise<void>;
 }
