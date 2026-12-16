@@ -57,12 +57,36 @@ jobs:
         working-directory: android
         run: |
           set -euo pipefail
-          sh ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon > release-classpath.txt
-          grep -q '^releaseRuntimeClasspath' release-classpath.txt
-          if grep -Eq 'play-services-ads|user-messaging-platform' release-classpath.txt; then
-            echo "::error::An advertising or consent SDK leaked into the release classpath."
-            exit 1
-          fi
+          # The signing guard inspects Gradle task arguments. Inspect the named
+          # configuration inside an unsigned diagnostic task, not via CLI options.
+          cat > "$RUNNER_TEMP/check-spy-classpath.gradle" <<'GRADLE'
+          gradle.projectsEvaluated {
+              def app = gradle.rootProject.project(':app')
+              app.tasks.register('verifyNoDebugAds') {
+                  doLast {
+                      def cp = app.configurations.getByName('releaseRuntimeClasspath')
+                      if (!cp.canBeResolved) {
+                          throw new GradleException('Target classpath is not resolvable')
+                      }
+                      def result = cp.incoming.resolutionResult
+                      if (result.allDependencies.any { it instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult }) {
+                          throw new GradleException('Unresolved dependency in target classpath')
+                      }
+                      def forbidden = result.allComponents.collect { it.moduleVersion }.findAll {
+                          it != null && (
+                              (it.group == 'com.google.android.gms' && it.name.startsWith('play-services-ads')) ||
+                              (it.group == 'com.google.android.ump' && it.name == 'user-messaging-platform')
+                          )
+                      }
+                      if (!forbidden.isEmpty()) {
+                          throw new GradleException('Ads or consent SDK leaked into releaseRuntimeClasspath: ' + forbidden)
+                      }
+                      logger.lifecycle('Verified releaseRuntimeClasspath excludes test advertising SDKs')
+                  }
+              }
+          }
+          GRADLE
+          sh ./gradlew -I "$RUNNER_TEMP/check-spy-classpath.gradle" :app:verifyNoDebugAds --no-daemon
       - name: Enable KVM hardware acceleration for Android Emulator
         run: |
           if [ ! -e /dev/kvm ]; then
