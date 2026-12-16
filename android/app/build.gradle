@@ -14,6 +14,8 @@ def hasCompleteReleaseSigningProperties = requiredReleaseSigningProperties.every
     keystoreProperties[propertyName]?.toString()?.trim()
 }
 
+def isolatedQaApk = providers.gradleProperty('spyQaApk').map { it == 'true' }.orElse(false)
+
 android {
     namespace = "com.quantumLimited.SPY"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -41,6 +43,13 @@ android {
         }
     }
     buildTypes {
+        debug {
+            if (isolatedQaApk.get()) {
+                applicationIdSuffix ".qa"
+                resValue "string", "app_name", "SPY QA"
+                resValue "string", "title_activity_main", "SPY QA"
+            }
+        }
         release {
             if (keystorePropertiesFile.exists()) {
                 signingConfig signingConfigs.release

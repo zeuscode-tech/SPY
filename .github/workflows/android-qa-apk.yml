@@ -1,0 +1,83 @@
+name: SPY isolated Android QA APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/spy-2-0-foundation]
+    paths:
+      - ".github/workflows/android-qa-apk.yml"
+      - "android/**"
+      - "app/**"
+      - "components/**"
+      - "data/**"
+      - "lib/**"
+      - "public/**"
+      - "scripts/build-capacitor.mjs"
+      - "capacitor.config.ts"
+      - "package*.json"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spy-qa-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qa-apk:
+    if: github.ref == 'refs/heads/feature/spy-2-0-foundation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android build tools
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+      - run: npm ci
+      - run: npm run cap:sync
+      - name: Assemble isolated debug APK only
+        working-directory: android
+        run: sh ./gradlew :app:assembleDebug -PspyQaApk=true --no-daemon
+      - name: Verify isolated package, debug signature and Google demo IDs
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          TOOLS="${SDK_ROOT}/build-tools/36.0.0"
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          BADGING=$("$TOOLS/aapt" dump badging "$APK")
+          grep -Fq "package: name='com.quantumLimited.SPY.qa'" <<< "$BADGING"
+          grep -Fxq "application-label:'SPY QA'" <<< "$BADGING"
+          grep -Fxq "application-debuggable" <<< "$BADGING"
+          SIGNER=$("$TOOLS/apksigner" verify --print-certs "$APK")
+          grep -Fq "CN=Android Debug" <<< "$SIGNER"
+          "$TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > "$RUNNER_TEMP/qa-manifest.txt"
+          grep -Eo 'ca-app-pub-[0-9]+~[0-9]+' "$RUNNER_TEMP/qa-manifest.txt" | sort -u > "$RUNNER_TEMP/qa-ids.txt"
+          test "$(cat "$RUNNER_TEMP/qa-ids.txt")" = "ca-app-pub-3940256099942544~3347511713"
+          # Scan compiled dex bytes to verify the demo interstitial and exclude real units.
+          unzip -p "$APK" 'classes*.dex' | grep -aoE 'ca-app-pub-[0-9]+/[0-9]+' | sort -u > "$RUNNER_TEMP/qa-units.txt"
+          # Google SDKs may embed other IDs from their own demo publisher.
+          grep -Fxq "ca-app-pub-3940256099942544/1033173712" "$RUNNER_TEMP/qa-units.txt"
+          if grep -qv '^ca-app-pub-3940256099942544/' "$RUNNER_TEMP/qa-units.txt"; then
+            echo "::error::Non-demo ad unit found in QA build"
+            exit 1
+          fi
+          mkdir -p qa-apk
+          cp "$APK" qa-apk/SPY-QA.apk
+          (cd qa-apk; sha256sum SPY-QA.apk > SHA256SUMS)
+      - name: Upload verified debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: spy-qa-apk-${{ github.sha }}
+          path: qa-apk/
+          if-no-files-found: error
+          retention-days: 7
