@@ -1,6 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
+import TestAdsSettings from "./TestAdsSettings";
 
 interface SettingsScreenProps {
   playersCount: number;
@@ -151,8 +152,9 @@ export default function SettingsScreen({
         <div className="mt-3 space-y-2 text-[12px] leading-relaxed text-white/55">
           <p>SPY работает без аккаунта и не требует интернета для игры.</p>
           <p>Имена игроков, свои слова и настройки сохраняются локально на устройстве.</p>
-          <p>В текущей версии нет рекламных и аналитических SDK.</p>
+          <p>В релизной сборке нет рекламных и аналитических SDK.</p>
         </div>
+        <TestAdsSettings />
         <a
           href="https://spy-privacy-quantum.netlify.app"
           target="_blank"

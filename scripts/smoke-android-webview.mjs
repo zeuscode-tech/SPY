@@ -8,7 +8,8 @@ import { spawnSync } from "node:child_process";
 import { normalizeUiText, uiTextIncludes } from "./smoke-text.mjs";
 
 const PACKAGE = "com.quantumLimited.SPY";
-const ARTIFACTS = "smoke-artifacts";
+const ARTIFACTS = process.env.SPY_SMOKE_ARTIFACTS || "smoke-artifacts";
+const TEST_OFFLINE_ADS = process.env.SPY_TEST_OFFLINE_ADS === "1";
 mkdirSync(ARTIFACTS, { recursive: true });
 const log = [];
 const failures = [];
@@ -19,6 +20,15 @@ function adb(...args) {
     throw Error(`adb ${args.join(" ")} failed: ${proc.error || proc.stderr}`);
   }
   return proc.stdout.trim();
+}
+function assertGameForeground(phase) {
+  const activity = adb("shell", "dumpsys", "activity", "activities");
+  const resumed = activity.split("\n")
+    .filter((line) => /mResumedActivity|topResumedActivity/.test(line));
+  assert.ok(resumed.some((line) => line.includes(PACKAGE) && /(?:\.MainActivity|MainActivity)\b/.test(line)),
+    `SPY game activity not resumed during ${phase}: ${resumed.slice(-2).join("; ")}`);
+  assert.ok(!resumed.some((line) => /AdActivity\b/.test(line)),
+    `Interstitial activity resumed during ${phase}: ${resumed.slice(-2).join("; ")}`);
 }
 function screenshot(name) {
   const proc = spawnSync("adb", ["exec-out", "screencap", "-p"], {
@@ -239,6 +249,20 @@ async function main() {
     })()`, "Empty selection lost on WebView reload");
     result("Empty category selection persists on reload", true);
 
+    if (TEST_OFFLINE_ADS) {
+      // After the final intentional page reload, opt in only while offline.
+      await click("Открыть настройки", "aria");
+      await click("Включить тестовую рекламу");
+      await waitForValue(`(async () => {
+        const bridge = window.Capacitor?.Plugins?.SpyAdsTest;
+        if (!bridge?.prepare) return false;
+        const state = await bridge.prepare();
+        return state?.enabled === true && state?.canRequestAds === false;
+      })()`, "Offline test opt-in requires native bridge enabled with no permission to request ads");
+      await click("Сохранить и вернуться");
+      await waitFor("Найди");
+      result("Native test ads opted in offline; requests unavailable", true);
+    }
     await click("Изменить");
     await click("Все +");
     await click("Готово");
@@ -246,6 +270,7 @@ async function main() {
     await click("Начать игру");
     await waitFor("Секретная карта");
     await waitFor("Алиса");
+    assertGameForeground("first private role");
     screenshot("03-role-hidden");
 
     for (let i = 0; i < 5; i++) {
@@ -263,6 +288,7 @@ async function main() {
     screenshot("05-starter");
     await click("Пропустить");
     await waitFor("Игра идёт");
+    assertGameForeground("discussion");
     screenshot("06-timer");
     result("Starter skip reaches discussion timer", true);
 
@@ -292,6 +318,7 @@ async function main() {
       'document.body.innerText.toLocaleLowerCase("ru").includes("кто был шпионом?")',
     );
     assert.ok(finished, "Results must reveal spies");
+    assertGameForeground("first results");
     screenshot("07-results");
     result("Early finish and results", true);
 
@@ -364,6 +391,42 @@ async function main() {
     await waitFor("Игра идёт");
     result("Selected starter reaches discussion timer", true);
 
+    // These are the second and third completed rounds (the Back-aborted
+    // replay above is not a completion). Exercise a real cadence boundary
+    // while offline: the next setup and its native Activity must stay usable.
+    for (let completed = 2; completed <= 3; completed++) {
+      await click("Завершить раунд досрочно");
+      await waitFor("Завершить раунд?");
+      await click("Подтвердить");
+      await waitFor("кто был шпионом?");
+      assertGameForeground(`offline results ${completed}`);
+      if (completed === 2) {
+        await click("Играть ещё");
+        for (let i = 0; i < 5; i++) {
+          await waitFor("Секретная карта");
+          await click("Открыть секретную роль", "aria");
+          await waitFor("Только для тебя");
+          assertGameForeground(`offline role ${i + 1}`);
+          await click("Скрыть роль");
+          await sleep(600);
+          await click(i === 4 ? "Перейти к игре" : "Следующий игрок");
+        }
+        await waitFor("Кто");
+        await click("Пропустить");
+        await waitFor("Игра идёт");
+        assertGameForeground("offline third discussion");
+      }
+    }
+    await click("В главное меню");
+    await waitFor("Найди");
+    assertGameForeground("offline menu after third completed round");
+    screenshot("12-offline-after-ad-boundary");
+    await click("Начать игру");
+    await waitFor("Секретная карта");
+    assertGameForeground("offline new round after ad boundary");
+    result("Three offline rounds, eligible menu exit and next round remain usable without a foreground interstitial",
+      true, TEST_OFFLINE_ADS ? "native test ads enabled offline" : "default opt-out");
+    note("Native AdMob test impression", "Offline gameplay smoke does not verify an online native test ad");
     note("Physical simultaneous multi-touch hardware", "WebView pointer logic passed; simultaneous hardware contacts require a manual device run");
   } catch (error) {
     console.error("Smoke failed:", error);

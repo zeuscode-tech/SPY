@@ -28,6 +28,7 @@ import RoleRevealScreen from "./RoleRevealScreen";
 import StarterScreen from "./StarterScreen";
 import PlayingScreen from "./PlayingScreen";
 import ResultsScreen from "./ResultsScreen";
+import { maybeShowRoundTestAd } from "../lib/testAds";
 import SettingsScreen from "./SettingsScreen";
 import { restoreSelectedCategories } from "../data/categorySelection";
 import {
@@ -321,6 +322,21 @@ export default function GameComponent(): JSX.Element {
 
   // ── Game state ──────────────────────────────────────────────────────────
   const [phase, setPhase] = useState<GamePhase>("setup");
+
+  // Count only completed rounds, never a cancelled round or a results re-render.
+  const adRound = useRef(0);
+  const countedResults = useRef(false);
+  useEffect(() => {
+    if (phase !== "results") {
+      countedResults.current = false;
+      return;
+    }
+    if (!countedResults.current) {
+      countedResults.current = true;
+      adRound.current += 1;
+    }
+  }, [phase]);
+
   const [spyIndices, setSpyIndices] = useState<Set<number>>(new Set());
 
   const [currentLocation, setCurrentLocation] = useState<string>("");
@@ -962,7 +978,10 @@ export default function GameComponent(): JSX.Element {
       spyNames={Array.from(spyIndices).map((idx) => getPlayerName(idx))}
       playersCount={settings.playersCount}
       onReplay={startGame}
-      onMenu={() => setPhase("setup")}
+      onMenu={() => {
+        setPhase("setup");
+        maybeShowRoundTestAd(adRound.current);
+      }}
     />
   );
 

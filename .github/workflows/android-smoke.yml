@@ -9,6 +9,8 @@ on:
       - "scripts/smoke-text.mjs"
       - "components/**"
       - "data/**"
+      - "lib/**"
+      - "tests/**"
       - "android/**"
       - "capacitor.config.ts"
       - "package.json"
@@ -44,11 +46,23 @@ jobs:
           "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
       - name: Install locked JS dependencies
         run: npm ci
+      - name: Check game and ad cadence
+        run: npm test && npm run type-check
       - name: Generate Android WebView assets
         run: npm run cap:sync
       - name: Build unsigned-from-production debug APK only
         run: sh ./gradlew assembleDebug --no-daemon
         working-directory: android
+      - name: Verify release classpath excludes test advertising SDKs
+        working-directory: android
+        run: |
+          set -euo pipefail
+          sh ./gradlew :app:dependencies --configuration releaseRuntimeClasspath --no-daemon > release-classpath.txt
+          grep -q '^releaseRuntimeClasspath' release-classpath.txt
+          if grep -Eq 'play-services-ads|user-messaging-platform' release-classpath.txt; then
+            echo "::error::An advertising or consent SDK leaked into the release classpath."
+            exit 1
+          fi
       - name: Enable KVM hardware acceleration for Android Emulator
         run: |
           if [ ! -e /dev/kvm ]; then
@@ -77,6 +91,11 @@ jobs:
             adb shell am start -W -n com.quantumLimited.SPY/.MainActivity
             sleep 8
             node scripts/smoke-android-webview.mjs
+            adb shell am force-stop com.quantumLimited.SPY
+            adb shell pm clear com.quantumLimited.SPY
+            adb shell am start -W -n com.quantumLimited.SPY/.MainActivity
+            sleep 8
+            SPY_TEST_OFFLINE_ADS=1 SPY_SMOKE_ARTIFACTS=smoke-artifacts/offline-ads node scripts/smoke-android-webview.mjs
       - name: Attach evidence and logs even on failure
         if: always()
         uses: actions/upload-artifact@v4
