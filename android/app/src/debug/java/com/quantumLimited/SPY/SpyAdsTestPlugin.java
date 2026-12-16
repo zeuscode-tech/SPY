@@ -32,6 +32,7 @@ public class SpyAdsTestPlugin extends Plugin {
     private String adLoadState = "idle";
     private long lastShown = Long.MIN_VALUE;
     private int lastAttempt, consentGeneration, settingsGeneration;
+    private String lastShowDecision = "not-requested";
     private InterstitialAd ready;
 
     private ConsentInformation consent() {
@@ -58,6 +59,7 @@ public class SpyAdsTestPlugin extends Plugin {
     private void report(PluginCall call) {
         JSObject result = new JSObject();
         result.put("enabled", enabled);
+        result.put("lastShowDecision", lastShowDecision);
         result.put("canRequestAds", enabled && consentVerified && consent().canRequestAds());
         result.put("privacyRequired", privacyRequired());
         result.put("networkValidated", online());
@@ -176,20 +178,32 @@ public class SpyAdsTestPlugin extends Plugin {
             int round = call.getInt("round", 0);
             long timestamp = call.getLong("timestamp", 0L);
             long age = System.currentTimeMillis() - timestamp;
-            if (!enabled || round < 3 || round % 3 != 0 || round <= lastAttempt
-                || age < 0 || age > 500) {
+            String rejected = !enabled ? "disabled"
+                : round < 3 || round % 3 != 0 ? "round-not-eligible"
+                : round <= lastAttempt ? "duplicate-round"
+                : timestamp == 0 ? "timestamp-invalid"
+                : age < 0 ? "timestamp-in-future"
+                : age > 500 ? "expired-boundary" : null;
+            if (rejected != null) {
+                lastShowDecision = rejected;
                 call.resolve();
                 return;
             }
             lastAttempt = round;
             long now = SystemClock.elapsedRealtime();
-            if (!consentVerified || !consent().canRequestAds() || !online()
-                || !focused(activity) || updating || showing
-                || (lastShown != Long.MIN_VALUE && now - lastShown < COOLDOWN)) {
+            rejected = !consentVerified || !consent().canRequestAds() ? "consent-not-verified"
+                : !online() ? "network-unvalidated"
+                : !focused(activity) ? "activity-not-focused"
+                : updating ? "consent-update-pending"
+                : showing ? "already-showing"
+                : lastShown != Long.MIN_VALUE && now - lastShown < COOLDOWN ? "cooldown" : null;
+            if (rejected != null) {
+                lastShowDecision = rejected;
                 call.resolve();
                 return;
             }
             if (ready == null || now - readyAt >= MAX_CACHE_AGE) {
+                lastShowDecision = ready == null ? "not-preloaded" : "preload-expired";
                 ready = null;
                 preload();
                 call.resolve();
@@ -198,12 +212,17 @@ public class SpyAdsTestPlugin extends Plugin {
             InterstitialAd ad = ready;
             ready = null;
             showing = true;
+            lastShowDecision = "sdk-show-invoked";
             ad.setFullScreenContentCallback(new FullScreenContentCallback() {
                 @Override public void onAdShowedFullScreenContent() {
                     lastShown = SystemClock.elapsedRealtime();
+                    lastShowDecision = "sdk-showed";
                 }
                 @Override public void onAdDismissedFullScreenContent() { finished(); }
-                @Override public void onAdFailedToShowFullScreenContent(@NonNull AdError error) { finished(); }
+                @Override public void onAdFailedToShowFullScreenContent(@NonNull AdError error) {
+                    lastShowDecision = "sdk-show-error";
+                    finished();
+                }
                 private void finished() {
                     showing = false;
                     preload();
@@ -212,6 +231,7 @@ public class SpyAdsTestPlugin extends Plugin {
             try {
                 ad.show(activity);
             } catch (RuntimeException unavailable) {
+                lastShowDecision = "sdk-show-exception";
                 showing = false;
             }
             // Game transitions never wait for an SDK dismissal or callback.
