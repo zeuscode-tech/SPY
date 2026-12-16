@@ -29,10 +29,35 @@ function hasGoogleAdForeground() {
       line.includes(`${PACKAGE}/com.google.android.gms.ads.AdActivity`));
 }
 function readTestAdLabel() {
-  screenshot("12-online-native-ad");
+  if (!screenshot("12-online-native-ad")) return false;
   const ocr = spawnSync("tesseract", [`${ARTIFACTS}/12-online-native-ad.png`, "stdout",
     "--psm", "11", "-l", "eng"], { encoding: "utf8", timeout: 10000 });
   return ocr.status === 0 && /\bTest\s+Ad\b/i.test(ocr.stdout || "");
+}
+function dismissSystemUiImmersiveIntro() {
+  // Only the verified emulator SystemUI education control may be tapped.
+  // No ad creative node, OCR-derived coordinate, or generic button is eligible.
+  const focusedSystemIntro = () => adb("shell", "dumpsys", "window", "windows").split("\n")
+    .find((line) => /mCurrentFocus=.*\bImmersiveModeConfirmation\b/.test(line))?.trim();
+  const intro = focusedSystemIntro();
+  if (!intro) return false;
+  const hierarchy = "/data/local/tmp/spy-test-ad-systemui.xml";
+  adb("shell", "rm", "-f", hierarchy);
+  adb("shell", "uiautomator", "dump", hierarchy);
+  const xml = adb("shell", "cat", hierarchy);
+  const nodes = xml.match(/<node\b[^>]*>/g) || [];
+  const fromSystemUi = (node) => /\bpackage="com\.android\.systemui"/.test(node);
+  if (!nodes.some((node) => fromSystemUi(node) && /\btext="Viewing full screen"/i.test(node))) return false;
+  const buttons = nodes.filter((node) => fromSystemUi(node) &&
+    /\btext="Got it"/i.test(node) && /\benabled="true"/.test(node) && /\bclickable="true"/.test(node));
+  assert.equal(buttons.length, 1, "SystemUI immersive intro confirmation not uniquely identified");
+  const bounds = buttons[0].match(/\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
+  assert.ok(bounds, "SystemUI confirmation lacks verified bounds");
+  const [x0, y0, x1, y1] = bounds.slice(1).map(Number);
+  assert.ok(x1 > x0 && y1 > y0 && hasGoogleAdForeground(), "SystemUI confirmation bounds or ad activity changed");
+  assert.equal(focusedSystemIntro(), intro, "Android immersive education focus changed");
+  adb("shell", "input", "tap", String(Math.floor((x0 + x1) / 2)), String(Math.floor((y0 + y1) / 2)));
+  return true;
 }
 function assertGameForeground(phase) {
   const activity = adb("shell", "dumpsys", "activity", "activities");
@@ -49,7 +74,9 @@ function screenshot(name) {
   });
   if (proc.status === 0 && proc.stdout?.length > 500) {
     writeFileSync(`${ARTIFACTS}/${name}.png`, proc.stdout);
+    return true;
   }
+  return false;
 }
 function result(name, passed, detail = "") {
   log.push({ name, status: passed ? "PASS" : "FAIL", detail });
@@ -468,17 +495,28 @@ async function main() {
             boundary?.adLoadState === "ready" ? "READY_BUT_NOT_OBSERVED" : "CAUSE_NOT_VERIFIED",
         }));
       }
-      const label = readTestAdLabel();
+      // AdActivity can be resumed before the creative is painted. Give the
+      // screenshot a bounded chance to render before asserting the label.
+      let label = false;
+      let introDismissed = false;
+      for (let i = 0; i < 10 && hasGoogleAdForeground(); i++) {
+        if (!introDismissed && i < 3) {
+          introDismissed = dismissSystemUiImmersiveIntro();
+          if (introDismissed) await sleep(500);
+        }
+        if (readTestAdLabel()) { label = true; break; }
+        await sleep(350);
+      }
+      if (!label) throw Error("NATIVE_AD_OBSERVED_BUT_VISIBLE_TEST_AD_LABEL_NOT_VERIFIED");
       writeFileSync(`${ARTIFACTS}/online-native-activity.txt`,
         adb("shell", "dumpsys", "activity", "activities").split("\n").filter(line =>
           /mResumedActivity|topResumedActivity/.test(line)).join("\n"));
+      result("Google AdActivity displayed a visible Test Ad at the third-round menu exit", true);
       // Hardware Back only; no creative/CTA tap. Some creatives may not
       // dismiss with Back. In that case this optional suite must not pass.
       adb("shell", "input", "keyevent", "KEYCODE_BACK");
       for (let i = 0; i < 20 && hasGoogleAdForeground(); i++) await sleep(250);
       assertGameForeground("dismissed native test ad");
-      if (!label) throw Error("NATIVE_AD_OBSERVED_BUT_VISIBLE_TEST_AD_LABEL_NOT_VERIFIED");
-      result("Google AdActivity displayed a visible Test Ad at the third-round menu exit", true);
     }
     await waitFor("Найди");
     assertGameForeground("menu after third completed round");
