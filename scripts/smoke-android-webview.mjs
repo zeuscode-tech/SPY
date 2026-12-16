@@ -254,8 +254,14 @@ async function main() {
     await cdp.send("Page.reload", { ignoreCache: true });
     await sleep(1000);
     await waitFor("Найди");
-    await click("Открыть настройки", "aria");
-    await waitFor("Настройки");
+    // The static setup can be visible before React hydrates it. Only retry
+    // this idempotent setup-to-settings action until the real form mounts.
+    await waitForValue(`(() => {
+      if (document.querySelector(\'input[placeholder="Игрок 1"]\')) return true;
+      const open = document.querySelector(\'button[aria-label="Открыть настройки"]\');
+      if (open && !open.disabled && open.getClientRects().length) open.click();
+      return false;
+    })()`, "Settings did not open after WebView reload", 12000);
     await waitForValue(
       `document.querySelector('input[placeholder="Игрок 1"]')?.value === "Алиса"`,
       "Player name did not persist after reload",
